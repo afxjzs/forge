@@ -1,98 +1,50 @@
-"""Anthropic SDK wrapper for LLM-powered features. Sonnet only. No fallbacks."""
+"""One-shot Claude calls for forge-bot, through the `claude` CLI on the Max login. No fallbacks."""
 
+import asyncio
+import json
 import logging
 
-import anthropic
-
-from config import ANTHROPIC_API_KEY, ANTHROPIC_MODEL
+from config import LLM_MODEL
+from services.claude_cli import CLAUDE_BIN, claude_env
 
 logger = logging.getLogger("forge-bot.llm")
 
 
-async def ask_claude(prompt: str, system: str = "", max_tokens: int = 4096) -> str:
-    """Send a prompt to Claude. Returns the text response.
+async def ask_claude(prompt: str, system: str = "", model: str = LLM_MODEL) -> str:
+    """Send one prompt to Claude (no tools, no saved session) and return the reply text.
 
-    Raises on failure — NEVER silently fails.
+    Raises RuntimeError carrying the CLI's reason on any failure. NEVER silently fails.
     """
-    client = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
-
-    messages = [{"role": "user", "content": prompt}]
-
-    kwargs = {
-        "model": ANTHROPIC_MODEL,
-        "max_tokens": max_tokens,
-        "messages": messages,
-    }
+    cmd = [CLAUDE_BIN, "-p", "--output-format", "json", "--model", model, "--tools", "", "--no-session-persistence"]
     if system:
-        kwargs["system"] = system
+        cmd += ["--system-prompt", system]
+    cmd.append(prompt)
 
-    response = await client.messages.create(**kwargs)
-
-    if not response.content:
-        raise RuntimeError("Claude returned empty response")
-
-    return response.content[0].text
-
-
-async def classify_note(note: str, project_name: str, existing_issues: list[dict] | None = None) -> dict:
-    """Classify a live note and check for duplicates against existing issues.
-
-    Returns: {
-        "action": "create"|"comment"|"skip",
-        "category": "bug"|"feature"|"ux"|"redirect",
-        "summary": "one-line summary",
-        "duplicate_of": null or issue number,
-        "comment": null or comment text for existing issue
-    }
-    """
-    issues_context = ""
-    if existing_issues:
-        issues_list = "\n".join(f"  #{i['number']}: {i['title']}" for i in existing_issues)
-        issues_context = f"""
-Existing open issues for this project:
-{issues_list}
-
-IMPORTANT: If this note is about the SAME problem as an existing issue, set action to "comment" and set duplicate_of to that issue number. Only create a new issue if it's genuinely different."""
-
-    prompt = f"""You are triaging a user's testing note for the "{project_name}" project.
-
-Note: "{note}"
-{issues_context}
-Classify into one category:
-- bug: error reports, crashes, broken features, something that doesn't work
-- feature: requests for new functionality, "should", "need", "add"
-- ux: observations about feel, speed, confusion, design
-- redirect: direction changes, "stop", "don't", "wrong approach"
-
-Decide the action:
-- "create": this is a NEW issue, not covered by any existing issue
-- "comment": this is related to an existing issue — add as a comment instead
-- "skip": this is an exact duplicate, already fully captured
-
-Respond with ONLY a JSON object:
-{{"action": "create|comment|skip", "category": "bug|feature|ux|redirect", "summary": "concise title for the issue", "duplicate_of": null, "comment": null}}
-
-If action is "comment", set duplicate_of to the issue number and comment to what to add.
-If action is "skip", set duplicate_of to the issue number."""
-
-    text = await ask_claude(prompt, max_tokens=300)
-
-    import json
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=claude_env(),
+    )
+    stdout, stderr = await proc.communicate()
+    err = stderr.decode("utf-8", errors="replace").strip()
 
     try:
-        result = json.loads(text.strip())
-        # Ensure required fields
-        result.setdefault("action", "create")
-        result.setdefault("category", "ux")
-        result.setdefault("summary", note[:100])
-        result.setdefault("duplicate_of", None)
-        result.setdefault("comment", None)
-        return result
+        result = json.loads(stdout)
     except json.JSONDecodeError:
-        logger.warning(
-            f"Claude returned unparseable JSON for classify_note, defaulting to 'create ux issue'. Raw response: {text[:200]}"
-        )
-        return {"action": "create", "category": "ux", "summary": note[:100], "duplicate_of": None, "comment": None}
+        raise RuntimeError(
+            f"claude exited {proc.returncode} without a JSON result. "
+            f"stderr: {err or '(empty)'} | stdout: {stdout[:300]!r}"
+        ) from None
+
+    if result.get("is_error") or proc.returncode != 0:
+        reason = result.get("result") or err or "no detail from the CLI"
+        raise RuntimeError(f"Claude call failed (exit {proc.returncode}): {reason}")
+
+    text = result.get("result") or ""
+    if not text.strip():
+        raise RuntimeError("Claude returned an empty response")
+    return text
 
 
 async def synthesize_specs(project_name: str, questions: list[str], answers: list[str]) -> dict:
@@ -116,14 +68,12 @@ Each value is the full markdown content for that file.
 
 Be concise. Reference existing docs rather than duplicating them."""
 
-    text = await ask_claude(prompt, system="You are a technical PM. Output valid JSON only.", max_tokens=4096)
-
-    import json
+    text = await ask_claude(prompt, system="You are a technical PM. Output valid JSON only.")
 
     try:
         return json.loads(text.strip())
     except json.JSONDecodeError:
-        # Try to extract JSON from the response
+        # The model sometimes wraps the JSON in a code fence: take the outermost object.
         start = text.find("{")
         end = text.rfind("}") + 1
         if start >= 0 and end > start:

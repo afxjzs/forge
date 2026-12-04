@@ -6,6 +6,7 @@ Runs two things concurrently:
 """
 
 import logging
+import os
 import threading
 
 import uvicorn
@@ -56,6 +57,13 @@ def main():
     if not BOT_TOKEN:
         log.error("No bot token found. Check ~/.forge-bot-token")
         return
+
+    log.info("AI calls run through the claude CLI on this host's Max login (no API key).")
+    if os.getenv("ANTHROPIC_API_KEY"):
+        log.warning(
+            "ANTHROPIC_API_KEY is set in forge-bot's environment and is IGNORED: claude subprocesses "
+            "get it stripped so they use the Max login. Remove it from the forge .env."
+        )
 
     # Start notification server in background thread
     notify_thread = threading.Thread(target=run_notify_server, daemon=True)
