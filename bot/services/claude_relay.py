@@ -8,16 +8,19 @@ permission gating, and mode-specific wrapup prompts.
 import asyncio
 import json
 import logging
-import os
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 from uuid import uuid4
 
+from services.claude_cli import CLAUDE_BIN, claude_env
+
 logger = logging.getLogger("forge-bot.relay")
 
-CLAUDE_BIN = os.getenv("CLAUDE_BIN", "/home/afxjzs/.local/bin/claude")
 DEFAULT_MODEL = "claude-opus-4-6"
 HEARTBEAT_INTERVAL = 30  # seconds
+# One stream-json event is one line, and the CLI's init event (tools, skills, MCP servers) alone
+# exceeds asyncio's default 64 KiB line limit. This is a ceiling, not an allocation.
+STREAM_LINE_LIMIT = 32 * 1024 * 1024
 
 
 # Tools that are safe to auto-approve (read-only operations)
@@ -87,15 +90,19 @@ class ClaudeCodeRelay:
         return tags.get(self.mode, "")
 
     def _base_cmd(self, write_approved: bool = False) -> list[str]:
-        """Build the base claude command."""
+        """Build the base claude command.
+
+        No --bare: bare mode accepts only an API key, and forge-bot runs on the Max login
+        like the forge workers. --verbose is required: `-p` refuses stream-json without it.
+        """
         cmd = [
             CLAUDE_BIN,
             "-p",
             "--output-format",
             "stream-json",
+            "--verbose",
             "--model",
             self.model,
-            "--bare",
         ]
 
         if write_approved:
@@ -139,6 +146,8 @@ class ClaudeCodeRelay:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.project_path,
+                env=claude_env(),
+                limit=STREAM_LINE_LIMIT,
             )
 
             response_text = await self._read_stream_response()
@@ -157,14 +166,18 @@ class ClaudeCodeRelay:
             self._current_process = None
 
     async def _read_stream_response(self) -> str:
-        """Read streaming JSON output from Claude and assemble the response text."""
-        if not self._current_process or not self._current_process.stdout:
-            return ""
+        """Read Claude's stream-json output and return the final reply text.
 
-        response_parts = []
-        result_text = None
+        Raises RuntimeError, carrying the CLI's own reason, when the CLI exits non-zero,
+        reports an error result, never produces a result, or replies with nothing.
+        """
+        proc = self._current_process
+        # Drain stderr concurrently so a chatty stderr can't fill its pipe and stall stdout.
+        stderr_task = asyncio.create_task(proc.stderr.read())
 
-        async for raw_line in self._current_process.stdout:
+        result_event = None
+
+        async for raw_line in proc.stdout:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -172,27 +185,17 @@ class ClaudeCodeRelay:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
-                logger.debug(f"Non-JSON line from Claude: {line[:200]}")
+                logger.warning(f"Relay [{self.mode}] non-JSON line from claude: {line[:200]}")
                 continue
 
             event_type = event.get("type", "")
 
             if event_type == "result":
-                # Final result event
-                result_text = event.get("result", "")
-                if event.get("is_error"):
-                    error_msg = result_text or "Unknown error from Claude Code"
-                    logger.error(f"Relay [{self.mode}] Claude error: {error_msg}")
-                    return f"Error: {error_msg}"
-                break
+                result_event = event
 
             elif event_type == "assistant":
-                # Intermediate assistant message with content
-                content = event.get("message", {}).get("content", [])
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        response_parts.append(block.get("text", ""))
-                    elif isinstance(block, dict) and block.get("type") == "tool_use":
+                for block in event.get("message", {}).get("content", []):
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
                         tool_name = block.get("name", "?")
                         # Update heartbeat with tool activity
                         if self.send_heartbeat:
@@ -205,18 +208,19 @@ class ClaudeCodeRelay:
                                 )
                             )
 
-            elif event_type == "content_block_delta":
-                delta = event.get("delta", {})
-                if delta.get("type") == "text_delta":
-                    response_parts.append(delta.get("text", ""))
+        await proc.wait()
+        stderr = (await stderr_task).decode("utf-8", errors="replace").strip()
 
-        # Wait for process to finish
-        await self._current_process.wait()
+        if result_event is None:
+            raise RuntimeError(f"claude exited {proc.returncode} without a result. stderr: {stderr or '(empty)'}")
+        if result_event.get("is_error") or proc.returncode != 0:
+            reason = result_event.get("result") or stderr or "no detail from the CLI"
+            raise RuntimeError(f"Claude Code failed (exit {proc.returncode}): {reason}")
 
-        # Prefer result text if available, fall back to assembled parts
-        if result_text is not None:
-            return result_text
-        return "".join(response_parts) if response_parts else "(no response)"
+        text = result_event.get("result") or ""
+        if not text.strip():
+            raise RuntimeError("Claude Code returned an empty reply")
+        return text
 
     def _start_heartbeat(self):
         """Start sending periodic heartbeat updates."""

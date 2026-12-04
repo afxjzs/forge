@@ -42,13 +42,14 @@ class AsyncLineIterator:
         return line
 
 
-def make_mock_process(events: list[dict], returncode: int = 0):
+def make_mock_process(events: list[dict], returncode: int = 0, stderr: bytes = b""):
     """Create a mock subprocess with async stdout yielding JSON events."""
     lines = [json.dumps(e).encode() + b"\n" for e in events]
 
     mock_proc = AsyncMock()
     mock_proc.stdout = AsyncLineIterator(lines)
     mock_proc.stderr = AsyncMock()
+    mock_proc.stderr.read = AsyncMock(return_value=stderr)
     mock_proc.wait = AsyncMock()
     mock_proc.returncode = returncode
     mock_proc.terminate = MagicMock()
@@ -145,7 +146,8 @@ class TestRelaySendMessage:
             assert result == "response"
             assert relay.message_count == 2
 
-    async def test_error_result(self):
+    async def test_error_result_raises_with_reason(self):
+        """An error result must raise, not come back dressed up as a normal reply."""
         relay = ClaudeCodeRelay("/tmp", "planning")
         mock_proc = make_mock_process(
             [
@@ -155,9 +157,8 @@ class TestRelaySendMessage:
         )
 
         with patch("services.claude_relay.asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = await relay.send_message("test")
-            assert "Error:" in result
-            assert "auth failed" in result
+            with pytest.raises(RuntimeError, match="auth failed"):
+                await relay.send_message("test")
 
 
 class TestRelayStreamParsing:
@@ -187,13 +188,16 @@ class TestRelayStreamParsing:
             result = await relay.send_message("test")
             assert result == "Hello world"
 
-    async def test_empty_stdout_returns_no_response(self):
+    async def test_cli_dying_without_output_raises_with_stderr(self):
+        """2026-12-04 bug: the CLI exited 1 with only stderr, and the relay replied "(no response)"."""
         relay = ClaudeCodeRelay("/tmp", "planning")
-        mock_proc = make_mock_process([])
+        mock_proc = make_mock_process(
+            [], returncode=1, stderr=b"Error: When using --print, --output-format=stream-json requires --verbose"
+        )
 
         with patch("services.claude_relay.asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = await relay.send_message("test")
-            assert result == "(no response)"
+            with pytest.raises(RuntimeError, match="requires --verbose"):
+                await relay.send_message("test")
 
     async def test_assistant_event_with_text_content(self):
         relay = ClaudeCodeRelay("/tmp", "planning")
@@ -209,7 +213,7 @@ class TestRelayStreamParsing:
             assert result == "from assistant"
 
     async def test_non_json_lines_ignored(self):
-        """Non-JSON output lines should be silently skipped."""
+        """Non-JSON output lines are skipped (with a logged warning) without losing the reply."""
         relay = ClaudeCodeRelay("/tmp", "planning")
 
         mock_proc = AsyncMock()
@@ -219,6 +223,7 @@ class TestRelayStreamParsing:
                 json.dumps({"type": "result", "result": "ok", "is_error": False}).encode() + b"\n",
             ]
         )
+        mock_proc.stderr.read = AsyncMock(return_value=b"")
         mock_proc.wait = AsyncMock()
         mock_proc.returncode = 0
         mock_proc.terminate = MagicMock()
@@ -335,6 +340,7 @@ class TestHeartbeat:
 
         mock_proc = AsyncMock()
         mock_proc.stdout = slow_lines()
+        mock_proc.stderr.read = AsyncMock(return_value=b"")
         mock_proc.wait = AsyncMock()
         mock_proc.returncode = 0
         mock_proc.terminate = MagicMock()

@@ -14,9 +14,9 @@ FORGE_API_URL = os.getenv("FORGE_API_URL", "http://127.0.0.1:8773")
 # Notification endpoint (forge scripts POST here)
 NOTIFY_PORT = int(os.getenv("FORGE_NOTIFY_PORT", "8774"))
 
-# Anthropic (for LLM-powered features only)
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6-20250514")
+# One-shot LLM calls (services/llm.py). They run through the claude CLI on the Max login,
+# like every other forge AI call, so there is no API key here.
+LLM_MODEL = "claude-sonnet-4-6"
 
 # Paths
 FORGE_ROOT = Path(os.getenv("FORGE_ROOT", str(Path.home() / "nexus" / "infra" / "dev-pipeline")))
